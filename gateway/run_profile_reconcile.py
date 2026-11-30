@@ -249,6 +249,14 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
         """Apply a selected diff under the reconcile lock, shared by the watcher and the
         serve/unserve control verbs. New profiles first get a runtime (reservation + store); one
         whose home another gateway owns or whose store is unusable is parked, not served."""
+        result, _receipts = await self._apply_profile_diff(
+            current, added, removed, changed, reason=reason, live=live, result=result)
+        return result
+
+    async def _apply_profile_diff(self, current, added, removed, changed, *, reason,
+                                  live=None, result=None) -> tuple:
+        """``(result, {profile: platform receipt})``: the one apply every named-profile path goes
+        through; each served profile it applied records its receipt in the PlatformChangeLedger."""
         from gateway.run import MultiplexConfigError
         from gateway.run_platform_reconcile import PlatformConfigUnreadable
         from gateway.run_runtime import park_profile, unpark_profile
@@ -260,7 +268,8 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
         known = dict(self._served_profile_homes or {})
         sigs = self._served_profile_signatures or {}
         if not (added or removed or changed):
-            return {**result, "served_profiles": self.served_profile_names()}
+            return {**result, "served_profiles": self.served_profile_names()}, {}
+        before = self._open_profile_receipts(added, changed)
         for name in removed:
             await self._unserve_profile(name, known[name])
             result["removed"].append(name)
@@ -336,12 +345,13 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             configs = getattr(self, "_profile_configs", None)
             if isinstance(configs, dict):
                 configs.pop(name, None)
+        receipts = self._close_profile_receipts(before, result.get("unreadable") or {})
         if added:
             from gateway.run_runtime import recover_served_native_rows
             await recover_served_native_rows(self)
             await self._after_profiles_added([(n, current[n]) for n in added])
         result["served_profiles"] = self.served_profile_names()
-        return result
+        return result, receipts
 
     def _drop_stale_platform_verdicts(self, name: str) -> None:
         """Before a changed profile's rescan, drop its ``<name>:<platform>`` status entries for
@@ -410,7 +420,7 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             if not self._running or getattr(self, "_draining", False):
                 return False  # shutdown began during the preflight await
             from hermes_constants import hermes_home_key
-            from tools.mcp_tool_scope import rekey_unscoped_connections
+            from tools.mcp.scope import rekey_unscoped_connections
             from tui_gateway.launch_profile_policy import activate_multi_profile_hosting
             activate_multi_profile_hosting()
             rekey_unscoped_connections(hermes_home_key(launch))
@@ -476,11 +486,11 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
         from contextvars import copy_context
         with _log_suppressed(logging.DEBUG, "log routing refresh failed", exc_info=True):
             _enable_multiplex_log_routing(self.config)
-        from tools.mcp_oauth import suppress_interactive_oauth
+        from tools.mcp.oauth import suppress_interactive_oauth
         loop = asyncio.get_running_loop()
         for profile_name, profile_home in profile_homes:
             try:
-                from tools.mcp_tool_discovery import discover_mcp_tools
+                from tools.mcp.discovery import discover_mcp_tools
                 with _profile_runtime_scope(Path(profile_home)), suppress_interactive_oauth():
                     await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
             except Exception:
@@ -584,7 +594,7 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
                 # ``_profile_runtime_scope`` home/secret override stays visible in the worker.
                 with _log_suppressed(logging.DEBUG, "scoped MCP shutdown failed", exc_info=True):
                     from hermes_constants import hermes_home_key
-                    from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+                    from tools.mcp.lifecycle import shutdown_mcp_servers
                     await asyncio.to_thread(shutdown_mcp_servers, scope=hermes_home_key(home))
                 with _log_suppressed(logging.DEBUG, "profile log handler release failed", exc_info=True):
                     from hermes_logging import release_profile_log_handlers
@@ -626,17 +636,32 @@ def _profile_lifecycle_verb(runner, *, serve: bool):
                 return {"error": f"profile '{name}' was removed or parked during startup"}
             return {"served": name, "served_profiles": result["served_profiles"]}
 
+    # name -> the latest request's operation, kept until a caller has read its outcome: a ``pending``
+    # answer is followed (``follow``) to the verb's own result, never to a served list that changes
+    # mid-operation (an unserve retires the authority before its adapters are torn down).
+    operations: dict = {}
+
     def handler(params):
-        future = asyncio.run_coroutine_threadsafe(apply(params.get("name")), loop)
+        name = params.get("name")
+        key = name if isinstance(name, str) else ""
+        if params.get("follow"):
+            future = operations.get(key)
+            if future is None:
+                return {"error": f"no {'serve' if serve else 'unserve'} of '{name}' is in flight"}
+        else:
+            future = operations[key] = asyncio.run_coroutine_threadsafe(apply(name), loop)
         try:
-            return future.result(timeout=5.0)
+            answer = future.result(timeout=5.0)
         except TimeoutError:
             # Keep running: the client must not interpret an incomplete teardown as stopped.
-            return {"pending": True, "served_profiles": runner.served_profile_names()}
+            return {"pending": True, "follow": True, "served_profiles": runner.served_profile_names()}
         except Exception as exc:
             from storage_user_copy import error_type_name
             logger.warning("Profile lifecycle request failed", exc_info=True)
-            return {"error": f"{error_type_name(exc)}: {exc}"}
+            answer = {"error": f"{error_type_name(exc)}: {exc}"}
+        if operations.get(key) is future:
+            del operations[key]
+        return answer
 
     return handler
 
@@ -663,8 +688,8 @@ def _mcp_config_reconciler(runner=None):
     primed: set = set()
 
     def _reconcile_current(label: str) -> None:
-        from tools.mcp_oauth import suppress_interactive_oauth
-        from tools.mcp_tool_discovery import reconcile_mcp_servers_with_config
+        from tools.mcp.oauth import suppress_interactive_oauth
+        from tools.mcp.discovery import reconcile_mcp_servers_with_config
         if label not in primed:
             primed.add(label)
             return  # first tick: startup discovery already reflects this config (or is still running)
